@@ -16,14 +16,15 @@ import os
 import subprocess
 import tempfile
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
@@ -37,9 +38,9 @@ from dubbing_pipeline import (
     synthesize_line_edge_tts,
 )
 
-app = FastAPI(title="KathaDub Studio Cloud API", version="2.0.0")
+app = FastAPI(title="KathaDub Studio Cloud API", version="2.1.0")
 
-# Open CORS so mobile & desktop web studio clients can connect to this HF Space URL
+# Open CORS so mobile & desktop web studio clients can connect to this Cloud Backend URL
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -50,12 +51,27 @@ app.add_middleware(
 
 EXPORT_DIR = Path(tempfile.gettempdir()) / "kathadub_fastapi_exports"
 EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+EXPORT_JOBS: Dict[str, Dict[str, Any]] = {}
 
 ALLOWED_EXPORT_FILES: Dict[str, str] = {
     "Final_Nepali_Dubbed_HD.mp4": "video/mp4",
     "Viral_60s_Promo_Clip.mp4": "video/mp4",
     "Nepali_Subtitles.srt": "text/plain; charset=utf-8",
+    "thumbnail.jpg": "image/jpeg",
 }
+
+
+def _update_job(job_id: str, **fields: Any) -> Dict[str, Any]:
+    job = EXPORT_JOBS.setdefault(job_id, {"job_id": job_id, "jobId": job_id})
+    job.update(fields)
+    job["updatedAt"] = datetime.now(timezone.utc).isoformat()
+    job_dir = EXPORT_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        (job_dir / "job.json").write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return job
 
 NEPALI_THEMES = [
     "Rich-Poor Romance (धनी-गरिब प्रेमकथा)",
@@ -175,15 +191,53 @@ def root():
         "service": "KathaDub Studio Cloud Backend",
         "status": "ok",
         "health": "/api/health",
+        "keepAlive": "/api/keep-alive",
         "docs": "/docs",
     }
 
 
-@app.get("/api/health")
-def health():
+async def _ping_supabase() -> str:
+    """Perform lightweight SELECT id FROM ott_catalog LIMIT 1 to prevent Supabase 7-day inactivity pause."""
+    supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    supabase_key = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not supabase_url or not supabase_key:
+        return "unconfigured"
+    try:
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.get(
+                f"{supabase_url}/rest/v1/ott_catalog",
+                params={"select": "id", "limit": "1"},
+                headers={
+                    "apikey": supabase_key,
+                    "Authorization": f"Bearer {supabase_key}",
+                },
+            )
+            if 200 <= resp.status_code < 300:
+                return "active"
+            return f"error_{resp.status_code}"
+    except Exception:
+        return "unreachable"
+
+
+@app.get("/api/keep-alive")
+async def keep_alive():
+    """Single Cron-job.org ping endpoint to keep both Render and Supabase awake 24/7."""
+    supabase_status = await _ping_supabase()
     return {
         "status": "ok",
-        "platform": "huggingface-spaces",
+        "render": "awake",
+        "supabase": supabase_status,
+    }
+
+
+@app.get("/api/health")
+async def health():
+    supabase_status = await _ping_supabase()
+    return {
+        "status": "ok",
+        "render": "awake",
+        "supabase": supabase_status,
+        "platform": "render-hf-cloud",
         "geminiModel": "gemini-2.5-flash",
         "ttsEngine": "edge-tts",
         "ffmpegAvailable": _has_ffmpeg(),
@@ -319,16 +373,186 @@ async def tts_preview(payload: TtsPreviewRequest):
     return FileResponse(str(out_file), media_type="audio/mpeg", filename=out_file.name)
 
 
+async def _run_export_job(
+    job_id: str,
+    video_title: str,
+    raw_source_url: str,
+    line_dicts: List[dict],
+) -> None:
+    """Async background render worker (512MB RAM friendly)."""
+    job_dir = EXPORT_DIR / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        _update_job(job_id, status="running", progress_pct=10, progressPct=10, stage="Downloading real HD movie from Archive.org...")
+        source_video = job_dir / "source_movie.mp4"
+        await _download_archive_mp4(raw_source_url, source_video)
+        if not source_video.exists() or source_video.stat().st_size < 50_000:
+            raise RuntimeError("Downloaded source MP4 is empty or corrupted.")
+
+        probed_duration, has_audio = _probe_video_meta(source_video)
+        max_line_end = max(float(l["endSec"]) for l in line_dicts) + 1.5
+        total_duration = probed_duration if probed_duration > 0 else max(8.0, max_line_end)
+
+        _update_job(
+            job_id,
+            status="running",
+            progress_pct=28,
+            progressPct=28,
+            stage=f"Synthesizing {len(line_dicts)} Nepali character voice lines via edge-tts...",
+        )
+        line_files: List[Path] = []
+        for idx, line in enumerate(line_dicts, start=1):
+            out_mp3 = job_dir / f"line_{idx:03d}.mp3"
+            await synthesize_line_edge_tts(line["nepaliText"], line["speaker"], out_mp3)
+            line_files.append(out_mp3)
+            if idx % 4 == 0 or idx == len(line_dicts):
+                pct = 28 + int(round((idx / max(1, len(line_dicts))) * 24))
+                _update_job(
+                    job_id,
+                    progress_pct=pct,
+                    progressPct=pct,
+                    stage=f"Synthesized {idx}/{len(line_dicts)} Nepali voice lines...",
+                )
+
+        srt_content = build_srt(line_dicts)
+        srt_path = job_dir / "Nepali_Subtitles.srt"
+        srt_path.write_text(srt_content, encoding="utf-8")
+
+        _update_job(job_id, progress_pct=56, progressPct=56, stage="Mixing full-length M&E soundtrack with sidechain ducking...")
+        dub_master = job_dir / "dub_master.wav"
+        delay_args: List[str] = []
+        filter_parts: List[str] = []
+        mix_inputs: List[str] = []
+        for idx, (fp, line) in enumerate(zip(line_files, line_dicts)):
+            delay_args.extend(["-i", str(fp)])
+            ms = max(0, int(round(float(line["startSec"]) * 1000)))
+            filter_parts.append(f"[{idx}:a]adelay={ms}|{ms},aresample=48000[a{idx}]")
+            mix_inputs.append(f"[a{idx}]")
+        amix_graph = (
+            f"{';'.join(filter_parts)};"
+            f"{''.join(mix_inputs)}amix=inputs={len(line_files)}:normalize=0,"
+            f"apad=whole_dur={total_duration:.2f}[dub]"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y", *delay_args,
+                "-filter_complex", amix_graph,
+                "-map", "[dub]",
+                "-t", f"{total_duration:.2f}",
+                "-ar", "48000", "-ac", "2",
+                "-threads", "2",
+                str(dub_master),
+            ],
+            check=True,
+        )
+
+        me_bed = job_dir / "me_bed.wav"
+        if has_audio:
+            extract_me_audio_bed(source_video, me_bed)
+        else:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-f", "lavfi",
+                    "-i", f"anullsrc=r=48000:cl=stereo:d={total_duration:.2f}",
+                    "-ac", "2",
+                    str(me_bed),
+                ],
+                check=True,
+            )
+
+        mixed_master = job_dir / "mixed_master.wav"
+        mix_dub_with_sidechain_ducking(me_bed, dub_master, mixed_master, total_duration=total_duration)
+
+        _update_job(
+            job_id,
+            progress_pct=74,
+            progressPct=74,
+            stage="Encoding 720p HD movie, 9:16 Reels promo & sharpest frame thumbnail...",
+        )
+        promo_duration = min(60.0, total_duration)
+        outputs = render_monetization_safe_exports(
+            source_video=source_video,
+            mixed_audio=mixed_master,
+            srt_file=srt_path,
+            output_dir=job_dir,
+            watermark_text="KathaDub OTT · Nepali Exclusive",
+            hook_start_sec=0.0,
+            hook_duration_sec=promo_duration,
+            total_duration_sec=total_duration,
+        )
+
+        hd_path = outputs["hd_video"]
+        promo_path = outputs["promo_video"]
+        thumb_path = outputs["thumbnail"]
+
+        result = {
+            "jobId": job_id,
+            "videoTitle": video_title,
+            "createdAt": datetime.now(timezone.utc).isoformat(),
+            "durationSec": round(total_duration, 1),
+            "promoDurationSec": round(promo_duration, 1),
+            "files": {
+                "hdVideoUrl": f"/api/export/download/{job_id}/Final_Nepali_Dubbed_HD.mp4",
+                "hdVideoName": "Final_Nepali_Dubbed_HD.mp4",
+                "hdVideoSizeBytes": hd_path.stat().st_size,
+                "promoVideoUrl": f"/api/export/download/{job_id}/Viral_60s_Promo_Clip.mp4",
+                "promoVideoName": "Viral_60s_Promo_Clip.mp4",
+                "promoVideoSizeBytes": promo_path.stat().st_size,
+                "thumbnailUrl": f"/api/export/download/{job_id}/thumbnail.jpg",
+                "thumbnailName": "thumbnail.jpg",
+                "thumbnailSizeBytes": thumb_path.stat().st_size if thumb_path.exists() else 0,
+                "srtUrl": f"/api/export/download/{job_id}/Nepali_Subtitles.srt",
+                "srtName": "Nepali_Subtitles.srt",
+                "srtSizeBytes": srt_path.stat().st_size,
+            },
+            "srtPreview": srt_content,
+            "ffmpegPipelineSteps": [
+                {
+                    "step": f"Download Real Source Movie ({round(source_video.stat().st_size / (1024 * 1024))} MB · {round(total_duration)}s)",
+                    "command": f"GET {raw_source_url} -> source_movie.mp4",
+                    "status": "completed",
+                },
+                {
+                    "step": "6-Voice edge-tts Nepali Synthesis (ne-NP-SagarNeural & ne-NP-HemkalaNeural)",
+                    "command": f"edge-tts --voice ne-NP-SagarNeural/HemkalaNeural ({len(line_dicts)} lines)",
+                    "status": "completed",
+                },
+                {
+                    "step": "Full-Length M&E Audio Preservation & Sidechain Dialogue Ducking",
+                    "command": "stereotools=mlev=0.015625 + sidechaincompress=threshold=0.03:ratio=8",
+                    "status": "completed",
+                },
+                {
+                    "step": "Render 720p HD MP4, 9:16 Promo & Auto-Thumbnail (512MB RAM Mode)",
+                    "command": "ffmpeg -c:v libx264 -preset ultrafast -crf 28 -threads 2 -movflags +faststart",
+                    "status": "completed",
+                },
+            ],
+            "dubbedLinesCount": len(line_dicts),
+        }
+
+        _update_job(
+            job_id,
+            status="completed",
+            progress_pct=100,
+            progressPct=100,
+            stage="Render complete — HD MP4, promo clip, SRT & thumbnail ready.",
+            error=None,
+            result=result,
+        )
+    except Exception as exc:
+        _update_job(
+            job_id,
+            status="failed",
+            stage="Render failed",
+            error=str(exc),
+        )
+
+
 @app.post("/api/export/render")
-async def export_render(payload: ExportRequest):
-    """
-    Full-length cloud dubbing render (Render / Hugging Face Spaces):
-      1. Downloads the REAL source_video_url MP4 from Archive.org
-      2. Synthesizes all 6-character Nepali voice lines via edge-tts
-      3. Preserves full-length original M&E background bed & applies sidechain ducking
-      4. Burns in UTF-8 Nepali Devanagari subtitles + corner watermark
-      5. Produces full-length Final_Nepali_Dubbed_HD.mp4, Viral_60s_Promo_Clip.mp4 & Nepali_Subtitles.srt
-    """
+async def export_render(payload: ExportRequest, background_tasks: BackgroundTasks):
+    """Queue an async full-length cloud render job and immediately return job_id."""
     if not payload.lines:
         raise HTTPException(status_code=400, detail="At least one script line is required.")
 
@@ -339,138 +563,47 @@ async def export_render(payload: ExportRequest):
             status_code=400,
             detail="source_video_url is required so FFmpeg renders the real movie instead of a blank screen.",
         )
+    _validate_archive_url(raw_source_url)
 
     job_id = f"job_{uuid.uuid4().hex[:12]}"
-    job_dir = EXPORT_DIR / job_id
-    job_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Download the REAL full-length movie video from Archive.org
-    source_video = job_dir / "source_movie.mp4"
-    await _download_archive_mp4(raw_source_url, source_video)
-    if not source_video.exists() or source_video.stat().st_size < 50_000:
-        raise HTTPException(status_code=502, detail="Downloaded source MP4 is empty or corrupted.")
-
-    probed_duration, has_audio = _probe_video_meta(source_video)
-
-    # 2. Synthesize each Nepali line with edge-tts
-    line_files: List[Path] = []
     line_dicts = [line.model_dump() for line in payload.lines]
-    for idx, line in enumerate(line_dicts, start=1):
-        out_mp3 = job_dir / f"line_{idx:03d}.mp3"
-        await synthesize_line_edge_tts(line["nepaliText"], line["speaker"], out_mp3)
-        line_files.append(out_mp3)
-
-    # 3. Write Nepali_Subtitles.srt
-    srt_content = build_srt(line_dicts)
-    srt_path = job_dir / "Nepali_Subtitles.srt"
-    srt_path.write_text(srt_content, encoding="utf-8")
-
-    max_line_end = max(float(l["endSec"]) for l in line_dicts) + 1.5
-    total_duration = probed_duration if probed_duration > 0 else max(8.0, max_line_end)
-
-    # 4. Assemble timed dialogue master track padded across the FULL movie duration
-    dub_master = job_dir / "dub_master.wav"
-    delay_args: List[str] = []
-    filter_parts: List[str] = []
-    mix_inputs: List[str] = []
-    for idx, (fp, line) in enumerate(zip(line_files, line_dicts)):
-        delay_args.extend(["-i", str(fp)])
-        ms = max(0, int(round(float(line["startSec"]) * 1000)))
-        filter_parts.append(f"[{idx}:a]adelay={ms}|{ms},aresample=48000[a{idx}]")
-        mix_inputs.append(f"[a{idx}]")
-    amix_graph = (
-        f"{';'.join(filter_parts)};"
-        f"{''.join(mix_inputs)}amix=inputs={len(line_files)}:normalize=0,"
-        f"apad=whole_dur={total_duration:.2f}[dub]"
+    _update_job(
+        job_id,
+        status="queued",
+        progress_pct=5,
+        progressPct=5,
+        stage="Queued for async cloud render...",
+        error=None,
+        result=None,
+        videoTitle=video_title,
     )
-    subprocess.run(
-        [
-            "ffmpeg", "-y", *delay_args,
-            "-filter_complex", amix_graph,
-            "-map", "[dub]",
-            "-t", f"{total_duration:.2f}",
-            "-ar", "48000", "-ac", "2",
-            str(dub_master),
-        ],
-        check=True,
-    )
-
-    # 5. Full-Length Real M&E Audio Bed & Sidechain Ducking
-    me_bed = job_dir / "me_bed.wav"
-    if has_audio:
-        extract_me_audio_bed(source_video, me_bed)
-    else:
-        subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-f", "lavfi",
-                "-i", f"anullsrc=r=48000:cl=stereo:d={total_duration:.2f}",
-                "-ac", "2",
-                str(me_bed),
-            ],
-            check=True,
-        )
-
-    mixed_master = job_dir / "mixed_master.wav"
-    mix_dub_with_sidechain_ducking(me_bed, dub_master, mixed_master, total_duration=total_duration)
-
-    # 6. Render FULL-LENGTH Final_Nepali_Dubbed_HD.mp4 + Viral_60s_Promo_Clip.mp4
-    promo_duration = min(60.0, total_duration)
-    outputs = render_monetization_safe_exports(
-        source_video=source_video,
-        mixed_audio=mixed_master,
-        srt_file=srt_path,
-        output_dir=job_dir,
-        watermark_text="KathaDub OTT · Nepali Exclusive",
-        hook_start_sec=0.0,
-        hook_duration_sec=promo_duration,
-    )
-
-    hd_path = outputs["hd_video"]
-    promo_path = outputs["promo_video"]
-
-    return {
-        "jobId": job_id,
-        "videoTitle": video_title,
-        "createdAt": "now",
-        "durationSec": round(total_duration, 1),
-        "promoDurationSec": round(promo_duration, 1),
-        "files": {
-            "hdVideoUrl": f"/api/export/download/{job_id}/Final_Nepali_Dubbed_HD.mp4",
-            "hdVideoName": "Final_Nepali_Dubbed_HD.mp4",
-            "hdVideoSizeBytes": hd_path.stat().st_size,
-            "promoVideoUrl": f"/api/export/download/{job_id}/Viral_60s_Promo_Clip.mp4",
-            "promoVideoName": "Viral_60s_Promo_Clip.mp4",
-            "promoVideoSizeBytes": promo_path.stat().st_size,
-            "srtUrl": f"/api/export/download/{job_id}/Nepali_Subtitles.srt",
-            "srtName": "Nepali_Subtitles.srt",
-            "srtSizeBytes": srt_path.stat().st_size,
+    background_tasks.add_task(_run_export_job, job_id, video_title, raw_source_url, line_dicts)
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job_id,
+            "jobId": job_id,
+            "status": "queued",
+            "progress_pct": 5,
+            "progressPct": 5,
+            "stage": "Queued for async cloud render...",
         },
-        "srtPreview": srt_content,
-        "ffmpegPipelineSteps": [
-            {
-                "step": f"Download Real Source Movie ({round(source_video.stat().st_size / (1024 * 1024))} MB · {round(total_duration)}s)",
-                "command": f"GET {raw_source_url} -> source_movie.mp4",
-                "status": "completed",
-            },
-            {
-                "step": "6-Voice edge-tts Nepali Synthesis (ne-NP-SagarNeural & ne-NP-HemkalaNeural)",
-                "command": f"edge-tts --voice ne-NP-SagarNeural/HemkalaNeural ({len(line_dicts)} lines)",
-                "status": "completed",
-            },
-            {
-                "step": "Full-Length M&E Audio Preservation & Sidechain Dialogue Ducking",
-                "command": "stereotools=mlev=0.015625 + sidechaincompress=threshold=0.03:ratio=8",
-                "status": "completed",
-            },
-            {
-                "step": "Render Full-Length Final_Nepali_Dubbed_HD.mp4 & Viral_60s_Promo_Clip.mp4",
-                "command": "ffmpeg -c:v libx264 -pix_fmt yuv420p + burned-in Noto Sans Devanagari subtitles + watermark",
-                "status": "completed",
-            },
-        ],
-        "dubbedLinesCount": len(line_dicts),
-    }
+    )
+
+
+@app.get("/api/export/status/{job_id}")
+def export_status(job_id: str):
+    """Poll async render status, percentage, stage, and final output payload."""
+    if not job_id.startswith("job_"):
+        raise HTTPException(status_code=400, detail="Invalid job_id.")
+    if job_id in EXPORT_JOBS:
+        return EXPORT_JOBS[job_id]
+    job_file = EXPORT_DIR / job_id / "job.json"
+    if job_file.exists():
+        data = json.loads(job_file.read_text(encoding="utf-8"))
+        EXPORT_JOBS[job_id] = data
+        return data
+    raise HTTPException(status_code=404, detail="Render job not found.")
 
 
 @app.get("/api/export/download/{job_id}/{filename}")

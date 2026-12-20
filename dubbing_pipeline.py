@@ -107,6 +107,44 @@ def mix_dub_with_sidechain_ducking(
     subprocess.run(cmd, check=True)
 
 
+def extract_best_thumbnail(
+    source_video: Path,
+    output_jpg: Path,
+    duration_sec: float = 0.0,
+) -> Path:
+    """Extract the sharpest representative frame from the movie as a 1280x720 poster thumbnail."""
+    seek_sec = max(1.0, min(duration_sec * 0.22, 180.0)) if duration_sec > 5 else 1.0
+    vf = (
+        "thumbnail=n=60,"
+        "scale='min(1280,iw)':720:force_original_aspect_ratio=decrease,"
+        "pad=1280:720:(ow-iw)/2:(oh-ih)/2"
+    )
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", f"{seek_sec:.2f}",
+        "-i", str(source_video),
+        "-vf", vf,
+        "-frames:v", "1",
+        "-q:v", "2",
+        "-threads", "2",
+        str(output_jpg),
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if proc.returncode != 0 or not output_jpg.exists() or output_jpg.stat().st_size < 1000:
+        # Simpler fallback at 1s if thumbnail filter hits a very short clip
+        subprocess.run([
+            "ffmpeg", "-y",
+            "-ss", "0.5",
+            "-i", str(source_video),
+            "-vf", "scale='min(1280,iw)':720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2",
+            "-frames:v", "1",
+            "-q:v", "2",
+            "-threads", "2",
+            str(output_jpg),
+        ], check=True)
+    return output_jpg
+
+
 def render_monetization_safe_exports(
     source_video: Path,
     mixed_audio: Path,
@@ -115,22 +153,25 @@ def render_monetization_safe_exports(
     watermark_text: str = "KathaDub OTT · Nepali Exclusive",
     hook_start_sec: float = 0.0,
     hook_duration_sec: float = 60.0,
+    total_duration_sec: float = 0.0,
 ) -> Dict[str, Path]:
     """
-    Render:
+    Render (512MB RAM optimized: -preset ultrafast -crf 28 -threads 2, 720p HD):
       1. Final_Nepali_Dubbed_HD.mp4 (Full-length H.264 1280x720 + burned-in Nepali subtitles + corner watermark)
       2. Viral_60s_Promo_Clip.mp4 (9:16 720x1280 vertical Reels/Shorts clip)
-      3. Nepali_Subtitles.srt
+      3. thumbnail.jpg (Sharpest movie frame poster)
+      4. Nepali_Subtitles.srt
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     final_hd = output_dir / "Final_Nepali_Dubbed_HD.mp4"
     promo_clip = output_dir / "Viral_60s_Promo_Clip.mp4"
+    thumb_jpg = output_dir / "thumbnail.jpg"
 
     safe_srt = str(srt_file).replace(":", "\\:")
     font_path = os.getenv("DEVANAGARI_FONT_PATH", "Noto Sans Devanagari")
 
     hd_vf = (
-        f"scale=1280:720:force_original_aspect_ratio=decrease,"
+        f"scale='min(1280,iw)':720:force_original_aspect_ratio=decrease,"
         f"pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
         f"subtitles='{safe_srt}':force_style='FontName={font_path},FontSize=20,"
         f"PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,Outline=2,MarginV=34',"
@@ -144,16 +185,16 @@ def render_monetization_safe_exports(
         "-i", str(mixed_audio),
         "-map", "0:v:0", "-map", "1:a:0",
         "-vf", hd_vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-threads", "2", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
         str(final_hd),
     ], check=True)
 
     # Vertical 9:16 Reels / Shorts promo clip with blurred background fill
     promo_vf = (
-        f"split[bg][fg];"
-        f"[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=18:8[bgb];"
+        f"scale='min(1280,iw)':720:force_original_aspect_ratio=decrease,split[bg][fg];"
+        f"[bg]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,boxblur=14:6[bgb];"
         f"[fg]scale=720:-2[fgs];"
         f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,"
         f"subtitles='{safe_srt}':force_style='FontName={font_path},FontSize=18,"
@@ -172,15 +213,18 @@ def render_monetization_safe_exports(
         "-i", str(mixed_audio),
         "-map", "0:v:0", "-map", "1:a:0",
         "-filter_complex", promo_vf,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-threads", "2", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k",
         "-movflags", "+faststart",
         str(promo_clip),
     ], check=True)
 
+    extract_best_thumbnail(source_video, thumb_jpg, duration_sec=total_duration_sec or hook_duration_sec)
+
     return {
         "hd_video": final_hd,
         "promo_video": promo_clip,
+        "thumbnail": thumb_jpg,
         "srt": srt_file,
     }
 
