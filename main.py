@@ -11,6 +11,7 @@ Features:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import subprocess
@@ -19,7 +20,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 from fastapi import BackgroundTasks, FastAPI, Header, HTTPException, Request
@@ -32,9 +33,11 @@ from pydantic import BaseModel
 from dubbing_pipeline import (
     VOICE_MAP,
     build_srt,
+    download_with_aria2c,
     extract_me_audio_bed,
     mix_dub_with_sidechain_ducking,
     render_monetization_safe_exports,
+    run_batch_tts,
     synthesize_line_edge_tts,
 )
 
@@ -137,8 +140,94 @@ def _validate_archive_url(raw_url: str) -> str:
     return raw_url
 
 
-async def _download_archive_mp4(url: str, dest: Path) -> None:
-    """Stream-download the full real Archive.org MP4 to disk following CDN redirects safely."""
+async def _resolve_lighter_archive_url(raw_url: str) -> str:
+    """Prefer a lighter 480p-720p H.264 MP4 derivative from Archive.org for 10x faster downloads."""
+    safe_url = _validate_archive_url(raw_url)
+    parsed = urlparse(safe_url)
+    parts = [p for p in parsed.path.split("/") if p]
+    if len(parts) < 3 or parts[0] != "download":
+        return safe_url
+    ident = parts[1]
+    if not ident or not all(ch.isalnum() or ch in "-_." for ch in ident):
+        return safe_url
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0, headers={"User-Agent": "KathaDubStudio/2.0"}) as client:
+            resp = await client.get(f"https://archive.org/metadata/{ident}/files")
+            if resp.status_code != 200:
+                return safe_url
+            files = resp.json().get("result", [])
+    except Exception:
+        return safe_url
+
+    candidates = []
+    for f in files:
+        name = str(f.get("name") or "")
+        if not name.lower().endswith(".mp4"):
+            continue
+        fmt = str(f.get("format") or "").lower()
+        # Keep playable H.264 / MPEG4 derivatives
+        if fmt and "mpeg4" not in fmt and "h.264" not in fmt and "mp4" not in fmt:
+            continue
+        try:
+            height = int(f.get("height") or 0)
+            size = int(f.get("size") or 0)
+        except (TypeError, ValueError):
+            height, size = 0, 0
+        if size <= 500_000:
+            continue
+        if 360 <= height <= 720 and size <= 260_000_000:
+            candidates.append((size, height, name))
+
+    if not candidates:
+        return safe_url
+
+    # Prefer the smallest 480p-720p derivative (still crisp HD/SD frames, downloads dramatically faster)
+    candidates.sort(key=lambda item: item[0])
+    chosen_name = candidates[0][2]
+    encoded_path = "/".join(quote(seg, safe="") for seg in chosen_name.split("/"))
+    candidate_url = f"https://archive.org/download/{ident}/{encoded_path}"
+    try:
+        return _validate_archive_url(candidate_url)
+    except HTTPException:
+        return safe_url
+
+
+async def _download_archive_mp4(url: str, dest: Path) -> tuple[str, bool]:
+    """
+    Download a lighter 480p/720p Archive.org MP4 via 16-connection aria2c,
+    falling back gracefully to streaming httpx if aria2c is unavailable or fails.
+    Returns (downloaded_url, used_aria2c).
+    """
+    target_url = await _resolve_lighter_archive_url(url)
+    safe_url = _validate_archive_url(target_url)
+
+    used_aria2 = await asyncio.to_thread(download_with_aria2c, safe_url, dest)
+    if used_aria2:
+        return safe_url, True
+
+    # Fallback: try original URL via httpx if lighter derivative failed
+    async with httpx.AsyncClient(
+        follow_redirects=True,
+        timeout=httpx.Timeout(30.0, read=300.0),
+        headers={"User-Agent": "KathaDubStudio/2.0"},
+    ) as client:
+        async with client.stream("GET", safe_url) as resp:
+            if resp.status_code >= 400 and safe_url != url:
+                return await _download_archive_mp4_httpx(url, dest), False
+            if resp.status_code >= 400:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Could not download source movie from Archive.org (HTTP {resp.status_code}).",
+                )
+            _validate_archive_url(str(resp.url))
+            with dest.open("wb") as out:
+                async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
+                    out.write(chunk)
+    return safe_url, False
+
+
+async def _download_archive_mp4_httpx(url: str, dest: Path) -> str:
     safe_url = _validate_archive_url(url)
     async with httpx.AsyncClient(
         follow_redirects=True,
@@ -155,6 +244,7 @@ async def _download_archive_mp4(url: str, dest: Path) -> None:
             with dest.open("wb") as out:
                 async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
                     out.write(chunk)
+    return safe_url
 
 
 def _probe_video_meta(video_path: Path) -> tuple[float, bool]:
@@ -383,9 +473,9 @@ async def _run_export_job(
     job_dir = EXPORT_DIR / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     try:
-        _update_job(job_id, status="running", progress_pct=10, progressPct=10, stage="Downloading real HD movie from Archive.org...")
+        _update_job(job_id, status="running", progress_pct=10, progressPct=10, stage="Turbo-downloading lighter 480p/720p MP4 from Archive.org (aria2c -x 16)...")
         source_video = job_dir / "source_movie.mp4"
-        await _download_archive_mp4(raw_source_url, source_video)
+        downloaded_url, used_aria2 = await _download_archive_mp4(raw_source_url, source_video)
         if not source_video.exists() or source_video.stat().st_size < 50_000:
             raise RuntimeError("Downloaded source MP4 is empty or corrupted.")
 
@@ -398,21 +488,25 @@ async def _run_export_job(
             status="running",
             progress_pct=28,
             progressPct=28,
-            stage=f"Synthesizing {len(line_dicts)} Nepali character voice lines via edge-tts...",
+            stage=f"Synthesizing {len(line_dicts)} Nepali voice lines concurrently (edge-tts ×8)...",
         )
-        line_files: List[Path] = []
-        for idx, line in enumerate(line_dicts, start=1):
-            out_mp3 = job_dir / f"line_{idx:03d}.mp3"
-            await synthesize_line_edge_tts(line["nepaliText"], line["speaker"], out_mp3)
-            line_files.append(out_mp3)
-            if idx % 4 == 0 or idx == len(line_dicts):
-                pct = 28 + int(round((idx / max(1, len(line_dicts))) * 24))
+
+        def _on_tts_progress(done: int, total: int) -> None:
+            if done % 4 == 0 or done == total:
+                pct = 28 + int(round((done / max(1, total)) * 24))
                 _update_job(
                     job_id,
                     progress_pct=pct,
                     progressPct=pct,
-                    stage=f"Synthesized {idx}/{len(line_dicts)} Nepali voice lines...",
+                    stage=f"Synthesized {done}/{total} Nepali voice lines concurrently...",
                 )
+
+        line_files = await run_batch_tts(
+            line_dicts,
+            job_dir,
+            concurrency=8,
+            on_progress=_on_tts_progress,
+        )
 
         srt_content = build_srt(line_dicts)
         srt_path = job_dir / "Nepali_Subtitles.srt"
@@ -468,7 +562,7 @@ async def _run_export_job(
             job_id,
             progress_pct=74,
             progressPct=74,
-            stage="Encoding 720p HD movie, 9:16 Reels promo & sharpest frame thumbnail...",
+            stage="Fast Audio-Swap (-c:v copy), 9:16 promo & auto-thumbnail...",
         )
         promo_duration = min(60.0, total_duration)
         outputs = render_monetization_safe_exports(
@@ -476,11 +570,13 @@ async def _run_export_job(
             mixed_audio=mixed_master,
             srt_file=srt_path,
             output_dir=job_dir,
-            watermark_text="KathaDub OTT · Nepali Exclusive",
+            watermark_text="Ramailo+ · Nepali Exclusive",
             hook_start_sec=0.0,
             hook_duration_sec=promo_duration,
             total_duration_sec=total_duration,
+            fast_audio_swap=True,
         )
+        used_fast_swap = bool(outputs.get("fast_audio_swap_used", False))
 
         hd_path = outputs["hd_video"]
         promo_path = outputs["promo_video"]
@@ -509,13 +605,17 @@ async def _run_export_job(
             "srtPreview": srt_content,
             "ffmpegPipelineSteps": [
                 {
-                    "step": f"Download Real Source Movie ({round(source_video.stat().st_size / (1024 * 1024))} MB · {round(total_duration)}s)",
-                    "command": f"GET {raw_source_url} -> source_movie.mp4",
+                    "step": f"Turbo Download Source Movie ({round(source_video.stat().st_size / (1024 * 1024))} MB · {round(total_duration)}s)",
+                    "command": (
+                        f"aria2c -x 16 -s 16 {downloaded_url} -> source_movie.mp4"
+                        if used_aria2
+                        else f"GET {downloaded_url} -> source_movie.mp4"
+                    ),
                     "status": "completed",
                 },
                 {
-                    "step": "6-Voice edge-tts Nepali Synthesis (ne-NP-SagarNeural & ne-NP-HemkalaNeural)",
-                    "command": f"edge-tts --voice ne-NP-SagarNeural/HemkalaNeural ({len(line_dicts)} lines)",
+                    "step": "Concurrent 6-Voice edge-tts Nepali Synthesis (Hz pitch, semaphore=8)",
+                    "command": f"asyncio.gather(edge-tts --pitch Hz, {len(line_dicts)} lines, ×8)",
                     "status": "completed",
                 },
                 {
@@ -524,8 +624,16 @@ async def _run_export_job(
                     "status": "completed",
                 },
                 {
-                    "step": "Render 720p HD MP4, 9:16 Promo & Auto-Thumbnail (512MB RAM Mode)",
-                    "command": "ffmpeg -c:v libx264 -preset ultrafast -crf 28 -threads 2 -movflags +faststart",
+                    "step": (
+                        "Fast Audio-Swap Mux (-c:v copy), 9:16 Promo & Auto-Thumbnail"
+                        if used_fast_swap
+                        else "Render 720p HD MP4, 9:16 Promo & Auto-Thumbnail (ultrafast fallback)"
+                    ),
+                    "command": (
+                        "ffmpeg -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 128k -movflags +faststart"
+                        if used_fast_swap
+                        else "ffmpeg -c:v libx264 -preset ultrafast -crf 28 -threads 2 -movflags +faststart"
+                    ),
                     "status": "completed",
                 },
             ],
